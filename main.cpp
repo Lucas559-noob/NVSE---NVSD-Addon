@@ -24,7 +24,9 @@ NVSEInterface* g_nvseInterface{};
 
 // Armazenamento em memória das traduções
 static std::unordered_map<UInt32, std::vector<std::string>> g_infoResponses;
+static std::unordered_map<UInt32, std::string>              g_infoPrompts;
 static std::unordered_map<UInt32, std::string>              g_lscrDescriptions;
+static std::unordered_map<UInt32, std::vector<std::string>> g_messageButtons;
 
 // ============================================================================
 // UTILITÁRIOS DE STRING E RESOLUÇÃO DE FORMID
@@ -136,7 +138,7 @@ static void ExtractResponsesFromObject(const nlohmann::json& obj, std::vector<st
 }
 
 // ============================================================================
-// CARREGAMENTO DE JSONs (.info.json E .lscr.json)
+// CARREGAMENTO DE JSONs (.info.json, .lscr.json E .mesg.json)
 // ============================================================================
 
 static void LoadAllStringJsons()
@@ -158,7 +160,7 @@ static void LoadAllStringJsons()
 			modIndexMap[ToLowerStr(modName)] = i;
 	}
 
-	enum class JsonKind { Info, Lscr };
+	enum class JsonKind { Info, Lscr, Mesg };
 
 	struct StringFileJob
 	{
@@ -182,6 +184,7 @@ static void LoadAllStringJsons()
 
 			const std::string infoSuffix = ".info.json";
 			const std::string lscrSuffix = ".lscr.json";
+			const std::string mesgSuffix = ".mesg.json";
 
 			JsonKind kind{};
 			std::string pluginLower;
@@ -197,6 +200,12 @@ static void LoadAllStringJsons()
 			{
 				kind = JsonKind::Lscr;
 				pluginLower = fnameLower.substr(0, fnameLower.size() - lscrSuffix.size());
+			}
+			else if (fnameLower.size() > mesgSuffix.size() &&
+				fnameLower.compare(fnameLower.size() - mesgSuffix.size(), mesgSuffix.size(), mesgSuffix) == 0)
+			{
+				kind = JsonKind::Mesg;
+				pluginLower = fnameLower.substr(0, fnameLower.size() - mesgSuffix.size());
 			}
 			else
 			{
@@ -218,13 +227,22 @@ static void LoadAllStringJsons()
 	g_infoResponses.clear();
 	g_infoResponses.reserve(80000);
 
+	g_infoPrompts.clear();
+	g_infoPrompts.reserve(4096);
+
 	g_lscrDescriptions.clear();
 	g_lscrDescriptions.reserve(2048);
 
+	g_messageButtons.clear();
+	g_messageButtons.reserve(2048);
+
 	size_t infoFilesLoaded = 0;
 	size_t infoEntriesTotal = 0;
+	size_t infoPromptsTotal = 0;
 	size_t lscrFilesLoaded = 0;
 	size_t lscrEntriesTotal = 0;
+	size_t mesgFilesLoaded = 0;
+	size_t mesgEntriesTotal = 0;
 
 	for (const auto& job : jobs)
 	{
@@ -255,6 +273,7 @@ static void LoadAllStringJsons()
 				if (!listNode) continue;
 
 				size_t fileCount = 0;
+				size_t filePromptCount = 0;
 				auto processInfoObj = [&](const nlohmann::json& obj)
 					{
 						if (!obj.is_object() || !obj.contains("FORM") || !obj["FORM"].is_string())
@@ -263,6 +282,16 @@ static void LoadAllStringJsons()
 						UInt32 resolvedFormID = 0;
 						if (!ResolveFormString(obj["FORM"].get<std::string>(), modIndexMap, job.modIndex, resolvedFormID))
 							return;
+
+						if (obj.contains("RNAM") && obj["RNAM"].is_string())
+						{
+							std::string prompt = Utf8ToWin1252(obj["RNAM"].get<std::string>());
+							if (!prompt.empty())
+							{
+								g_infoPrompts[resolvedFormID] = std::move(prompt);
+								++filePromptCount;
+							}
+						}
 
 						std::vector<std::string> resps;
 						ExtractResponsesFromObject(obj, resps);
@@ -285,10 +314,12 @@ static void LoadAllStringJsons()
 				}
 
 				infoEntriesTotal += fileCount;
+				infoPromptsTotal += filePromptCount;
 				++infoFilesLoaded;
-				_MESSAGE("[NVSD] [INFO] %s (modIdx=%u) -> %zu falas lidas", job.fileName.c_str(), job.modIndex, fileCount);
+				_MESSAGE("[NVSD] [INFO] %s (modIdx=%u) -> %zu falas lidas, %zu prompts RNAM",
+					job.fileName.c_str(), job.modIndex, fileCount, filePromptCount);
 			}
-			else // JsonKind::Lscr
+			else if (job.kind == JsonKind::Lscr)
 			{
 				const nlohmann::json* listNode = nullptr;
 				if (root.is_array())
@@ -337,6 +368,75 @@ static void LoadAllStringJsons()
 				++lscrFilesLoaded;
 				_MESSAGE("[NVSD] [LSCR] %s (modIdx=%u) -> %zu loadscreens lidas", job.fileName.c_str(), job.modIndex, fileCount);
 			}
+			else // JsonKind::Mesg
+			{
+				const nlohmann::json* listNode = nullptr;
+				if (root.is_array())
+					listNode = &root;
+				else if (root.is_object() && root.contains("MESG"))
+					listNode = &root["MESG"];
+				else if (root.is_object() && root.contains("mesg"))
+					listNode = &root["mesg"];
+				else if (root.is_object())
+					listNode = &root;
+
+				if (!listNode) continue;
+
+				size_t fileCount = 0;
+				auto processMesgObj = [&](const nlohmann::json& obj)
+					{
+						if (!obj.is_object() || !obj.contains("FORM") || !obj["FORM"].is_string())
+							return;
+						if (!obj.contains("ITXT"))
+							return;
+
+						UInt32 resolvedFormID = 0;
+						if (!ResolveFormString(obj["FORM"].get<std::string>(), modIndexMap, job.modIndex, resolvedFormID))
+							return;
+
+						std::vector<std::string> buttons;
+						const auto& itxt = obj["ITXT"];
+						if (itxt.is_array())
+						{
+							for (const auto& item : itxt)
+							{
+								if (item.is_string())
+								{
+									std::string text = Utf8ToWin1252(item.get<std::string>());
+									if (!text.empty())
+										buttons.push_back(std::move(text));
+								}
+							}
+						}
+						else if (itxt.is_string())
+						{
+							std::string text = Utf8ToWin1252(itxt.get<std::string>());
+							if (!text.empty())
+								buttons.push_back(std::move(text));
+						}
+
+						if (!buttons.empty())
+						{
+							g_messageButtons[resolvedFormID] = std::move(buttons);
+							++fileCount;
+						}
+					};
+
+				if (listNode->is_array())
+				{
+					for (const auto& entry : *listNode)
+						processMesgObj(entry);
+				}
+				else if (listNode->is_object())
+				{
+					for (auto it = listNode->begin(); it != listNode->end(); ++it)
+						processMesgObj(it.value());
+				}
+
+				mesgEntriesTotal += fileCount;
+				++mesgFilesLoaded;
+				_MESSAGE("[NVSD] [MESG] %s (modIdx=%u) -> %zu menus lidos", job.fileName.c_str(), job.modIndex, fileCount);
+			}
 		}
 		catch (const std::exception& e)
 		{
@@ -346,9 +446,72 @@ static void LoadAllStringJsons()
 
 	_MESSAGE("[NVSD] Total INFO: %zu arquivos, %zu registros unicos (entradas=%zu)",
 		infoFilesLoaded, g_infoResponses.size(), infoEntriesTotal);
+	_MESSAGE("[NVSD] Total RNAM: %zu prompts unicos", g_infoPrompts.size());
 	_MESSAGE("[NVSD] Total LSCR: %zu arquivos, %zu registros unicos (entradas=%zu)",
 		lscrFilesLoaded, g_lscrDescriptions.size(), lscrEntriesTotal);
+	_MESSAGE("[NVSD] Total MESG: %zu arquivos, %zu menus unicos (entradas=%zu)",
+		mesgFilesLoaded, g_messageButtons.size(), mesgEntriesTotal);
 #endif
+}
+
+// ============================================================================
+// APLICAÇÃO DOS PROMPTS RNAM (opções de diálogo)
+// ============================================================================
+
+static void ApplyInfoPrompts()
+{
+	size_t applied = 0;
+
+	for (const auto& kv : g_infoPrompts)
+	{
+		TESForm* form = LookupFormByID(kv.first);
+		if (form && form->typeID == kFormType_TESTopicInfo)
+		{
+			static_cast<TESTopicInfo*>(form)->prompt.Set(kv.second.c_str());
+			++applied;
+		}
+		else
+		{
+			_ERROR("[NVSD] RNAM: form %08X nao resolvido (form=%p, tipo=%u)",
+				kv.first, form, form ? form->typeID : 0);
+		}
+	}
+
+	_MESSAGE("[NVSD] Prompts RNAM aplicados: %zu de %zu", applied, g_infoPrompts.size());
+}
+
+// ============================================================================
+// APLICAÇÃO DOS BOTÕES ITXT (menus de MESG)
+// ============================================================================
+
+static void ApplyMessageButtons()
+{
+	size_t applied = 0;
+	size_t appliedButtons = 0;
+
+	for (const auto& kv : g_messageButtons)
+	{
+		TESForm* form = LookupFormByID(kv.first);
+		if (form && form->typeID == kFormType_BGSMessage)
+		{
+			BGSMessage* message = static_cast<BGSMessage*>(form);
+			size_t idx = 0;
+			for (auto iter = message->buttons.Begin(); !iter.End() && idx < kv.second.size(); ++iter, ++idx)
+			{
+				iter->buttonText.Set(kv.second[idx].c_str());
+				++appliedButtons;
+			}
+			++applied;
+		}
+		else
+		{
+			_ERROR("[NVSD] MESG: form %08X nao resolvido (form=%p, tipo=%u)",
+				kv.first, form, form ? form->typeID : 0);
+		}
+	}
+
+	_MESSAGE("[NVSD] Botoes ITXT aplicados: %zu de %zu menus (%zu botoes)",
+		applied, g_messageButtons.size(), appliedButtons);
 }
 
 // ============================================================================
@@ -550,6 +713,8 @@ void MessageHandler(NVSEMessagingInterface::Message* msg)
 	if (msg->type == NVSEMessagingInterface::kMessage_DeferredInit)
 	{
 		LoadAllStringJsons();
+		ApplyInfoPrompts();
+		ApplyMessageButtons();
 		InstallTopicInfoHook();
 		InstallLscrHook();
 	}
